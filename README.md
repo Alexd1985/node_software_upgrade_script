@@ -1,4 +1,4 @@
-# EZ NODE UPDATER
+# SCRIPT NODE UPDATER
 
 download the script
 

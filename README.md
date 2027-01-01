@@ -6,10 +6,10 @@ download the script
 
 make executable:
 
-> `chmod +x softare_upgrade.sh`
+> `chmod +x software_upgrade.sh`
  
 run:
 
-> `./softare_upgrade.sh`
+> `./software_upgrade.sh`
 
 Enjoy!

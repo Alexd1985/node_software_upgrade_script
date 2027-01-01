@@ -25,7 +25,7 @@ ask_yes() { local response; read -r -p "$1 [y/N]: " response || return 1; [[ "$r
 require() { command -v "$1" >/dev/null 2>&1 || fail "Missing command: $1"; }
 trap 'rc=$?; if (( rc != 0 )); then warn "Stopped during: $CURRENT_STAGE (exit $rc). Log: $LOG_FILE"; fi' EXIT
 
-[[ $EUID -ne 0 ]] || fail 'Run as corenode (regular user), not root.'
+[[ $EUID -ne 0 ]] || fail 'Run as your_user (regular user), not root.'
 for tool in bash git curl cabal ghc jq df free nproc install mktemp stat; do require "$tool"; done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || fail 'JOBS must be a positive integer.'
 

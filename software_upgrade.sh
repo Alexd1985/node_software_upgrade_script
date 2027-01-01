@@ -1,225 +1,162 @@
-#!/bin/bash
-# shellcheck disable=SC2086,SC1090,SC2059
-# shellcheck source=/dev/null
-backtitle="EZ NODE UPDATER"
+#!/usr/bin/env bash
+# Interactive Cardano node/CLI source upgrade for a Guild Operators deployment.
+set -Eeuo pipefail
+IFS=$'\n\t'
 
-##########################################
-# User Variables - Change as desired     #
-# command line flags override set values #
-##########################################
-CURL_TIMEOUT=60        # Maximum time in seconds that you allow the file download operation to take before aborting (Default: 60s)
-UPDATE_CHECK='N'       # Check if there is an updated version of software upgrade script to download
+SRC_DIR="${SRC_DIR:-$HOME/git/cardano-node}"
+BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+BACKUP_ROOT="${BACKUP_ROOT:-$HOME/cardano-backup}"
+LOG_DIR="${LOG_DIR:-$HOME/cardano-upgrade-logs}"
+REPO_URL='https://github.com/IntersectMBO/cardano-node.git'
+API_URL='https://api.github.com/repos/IntersectMBO/cardano-node/releases?per_page=15'
+JOBS="${JOBS:-4}"
+SERVICE=''
+CURRENT_STAGE='initialization'
+mkdir -p "$LOG_DIR"
+LOG_FILE="$LOG_DIR/upgrade-$(date +%Y%m%d-%H%M%S).log"
+exec > >(tee -a "$LOG_FILE") 2>&1
 
+color() { if [[ -t 1 ]]; then printf '\033[%sm' "$1"; fi; }
+reset_color() { if [[ -t 1 ]]; then printf '\033[0m'; fi; }
+info() { printf '\n'; color '1;36'; printf '[INFO]'; reset_color; printf ' %s\n' "$*"; }
+warn() { color '1;33'; printf '[WARN]'; reset_color; printf ' %s\n' "$*"; }
+fail() { color '1;31'; printf '[ERROR]'; reset_color; printf ' %s\n' "$*" >&2; exit 1; }
+ask_yes() { local response; read -r -p "$1 [y/N]: " response || return 1; [[ "$response" =~ ^[Yy]([Ee][Ss])?$ ]]; }
+require() { command -v "$1" >/dev/null 2>&1 || fail "Missing command: $1"; }
+trap 'rc=$?; if (( rc != 0 )); then warn "Stopped during: $CURRENT_STAGE (exit $rc). Log: $LOG_FILE"; fi' EXIT
 
+[[ $EUID -ne 0 ]] || fail 'Run as corenode (regular user), not root.'
+for tool in bash git curl cabal ghc jq df free nproc install mktemp stat; do require "$tool"; done
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || fail 'JOBS must be a positive integer.'
 
-#######################
-#  CHECK FOR UPDATES  #
-#######################
+info 'Current environment'
+printf 'User: %s\nSource: %s\nBinaries: %s\n' "$(id -un)" "$SRC_DIR" "$BIN_DIR"
+for tool in ghc cabal git; do "$tool" --version | head -n 2; done
+for binary in cardano-node cardano-cli; do
+  if [[ -x "$BIN_DIR/$binary" ]]; then
+    "$BIN_DIR/$binary" version 2>/dev/null | head -n 2 || true
+  else
+    warn "$BIN_DIR/$binary not installed"
+  fi
+done
+free -h; df -h "$HOME"; printf 'CPU threads: %s; build jobs: %s\n' "$(nproc)" "$JOBS"
+warn 'Build may use significant RAM and disk; a ledger replay may be required after upgrading.'
 
-shift $((OPTIND -1))
+CURRENT_STAGE='fetching release information'
+info 'GitHub releases (release status is informational; verify mainnet approval separately)'
+if RELEASE_JSON=$(curl --fail --silent --show-error --location --connect-timeout 10 --max-time 30 "$API_URL"); then
+  printf '%s\n' "$RELEASE_JSON" | jq -r '.[] | "  \(.tag_name)  [\(if .prerelease then "PRE-RELEASE" else "release" end)]  \(.published_at // "")"' || warn 'Could not parse GitHub releases.'
+else
+  warn 'GitHub release list unavailable. You can still enter a tag if Git is reachable.'
+fi
+printf '\n'
+read -r -p 'Version/tag to compile [11.2.4]: ' VERSION || exit 1
+VERSION="${VERSION:-11.2.4}"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || fail 'Invalid tag format.'
+info "Selected tag: $VERSION"
+if [[ "$VERSION" != '11.2.4' ]]; then warn 'Selected a version other than 11.2.4. Check release notes and mainnet approval.'; fi
 
-[[ -z ${CURL_TIMEOUT} ]] && CURL_TIMEOUT=60
-[[ -z ${UPDATE_CHECK} ]] && UPDATE_CHECK='Y'
+CURRENT_STAGE='preparing Git checkout'
+if [[ -d "$SRC_DIR/.git" ]]; then
+  cd "$SRC_DIR"
+  [[ -z "$(git status --porcelain)" ]] || fail "Source tree has local changes. Commit/stash them first: $SRC_DIR"
+  git fetch --tags --recurse-submodules origin
+else
+  [[ ! -e "$SRC_DIR" ]] || fail "Source path exists but is not a Git repository: $SRC_DIR"
+  mkdir -p "$(dirname "$SRC_DIR")"
+  git clone --recurse-submodules "$REPO_URL" "$SRC_DIR"
+  cd "$SRC_DIR"
+fi
+# Only exact, known tag names are allowed.
+git rev-parse --verify --quiet "refs/tags/$VERSION^{commit}" >/dev/null || fail "Tag $VERSION not found."
+git checkout --detach "refs/tags/$VERSION"
+[[ "$(git describe --tags --exact-match)" == "$VERSION" ]] || fail 'Checkout tag mismatch.'
+git submodule update --init --recursive
+info "Checked out $(git describe --tags --exact-match) at $(git rev-parse --short HEAD)"
 
-get_input() {
-  printf "%s (default: %s): " "$1" "$2" >&2; read -r answer
-  if [ -z "$answer" ]; then echo "$2"; else echo "$answer"; fi
-}
+info 'Inspect cabal project constraints before building'
+grep -nE '^(with-compiler:|index-state:|compiler:)' cabal.project 2>/dev/null || true
+if ! ask_yes "Build cardano-node and cardano-cli from $VERSION with -j$JOBS?"; then info 'Cancelled before build.'; exit 0; fi
 
-get_answer() {
-  printf "%s (yes/no): " "$*" >&2; read -r answer
-  while : 
-  do
-    case $answer in
-    [Yy]*)
-      return 0;;
-    [Nn]*)
-      return 1;;
-    *) printf "%s" "Please enter 'yes' or 'no' to continue: " >&2; read -r answer
-    esac
+CURRENT_STAGE='compiling'
+info 'Updating Cabal package index'
+cabal update
+info "Building node and CLI (jobs=$JOBS). Existing installed binaries remain untouched."
+cabal build cardano-node cardano-cli --disable-tests --disable-profiling "-j$JOBS"
+
+CURRENT_STAGE='validating build'
+NODE_BUILT="$(cabal list-bin cardano-node)"
+CLI_BUILT="$(cabal list-bin cardano-cli)"
+[[ -f "$NODE_BUILT" && -x "$NODE_BUILT" ]] || fail 'Built cardano-node not found.'
+[[ -f "$CLI_BUILT" && -x "$CLI_BUILT" ]] || fail 'Built cardano-cli not found.'
+info 'Compiled binary versions'
+"$NODE_BUILT" --version
+"$CLI_BUILT" version
+NODE_VER="$("$NODE_BUILT" --version | head -n 1)"
+[[ "$NODE_VER" == "cardano-node $VERSION "* ]] || fail "Node version mismatch: $NODE_VER"
+info "Build passed. Node: $NODE_BUILT"
+info "CLI: $CLI_BUILT"
+if ! ask_yes 'Install these compiled binaries into ~/.local/bin now?'; then info 'Build complete; binaries NOT installed.'; exit 0; fi
+
+CURRENT_STAGE='preparing installation'
+mkdir -p "$BIN_DIR" "$BACKUP_ROOT"
+BACKUP_DIR="$BACKUP_ROOT/upgrade-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR"
+for binary in cardano-node cardano-cli; do
+  if [[ -e "$BIN_DIR/$binary" ]]; then
+    cp -a "$BIN_DIR/$binary" "$BACKUP_DIR/$binary"
+  fi
+done
+info "Existing binaries backed up to: $BACKUP_DIR"
+
+info 'Detecting systemd service'
+if command -v systemctl >/dev/null 2>&1; then
+  for candidate in cnode cardano-node; do
+    if systemctl cat "$candidate.service" >/dev/null 2>&1; then SERVICE="$candidate"; break; fi
   done
-}
-
-URL_RAW="https://raw.githubusercontent.com/Alexd1985/node_software_upgrade_script/main/software_upgrade.sh"
-
-# Check if software_upgrade.sh update is available
-PARENT="/opt/cardano/cnode/scripts"
-if [[ ${UPDATE_CHECK} = 'Y' ]] && curl -s -f -m ${CURL_TIMEOUT} -o "${PARENT}"/software_upgrade.sh.tmp ${URL_RAW} 2>/dev/null; then
-  TEMPL_CMD=$(awk '/^backtitle/,0' "${PARENT}"/software_upgrade.sh)
-  TEMPL2_CMD=$(awk '/^backtitle/,0' "${PARENT}"/software_upgrade.sh.tmp)
-  if [[ "$(echo ${TEMPL_CMD} | sha256sum)" != "$(echo ${TEMPL2_CMD} | sha256sum)" ]]; then
-    if get_answer "A new version of software_upgrade script is available, do you want to download the latest version?"; then
-      cp "${PARENT}"/software_upgrade.sh "${PARENT}/software_upgrade.sh_bkp$(date +%s)"
-      STATIC_CMD=$(awk '/#!/{x=1}/^backtitle/{exit} x' "${PARENT}"/software_upgrade.sh)
-      printf '%s\n%s\n' "$STATIC_CMD" "$TEMPL2_CMD" > "${PARENT}"/software_upgrade.sh.tmp
-      {
-        mv -f "${PARENT}"/software_upgrade.sh.tmp "${PARENT}"/software_upgrade.sh && \
-        chmod 755 "${PARENT}"/software_upgrade.sh && \
-        echo -e "\nUpdate applied successfully, please run software upgrade again!\n" && \
-        exit 0; 
-      } || {
-        echo -e "Update failed!\n\nPlease manually download latest version of software upgrade script from GitHub" && \
-        exit 1;
-      }
+fi
+if [[ -n "$SERVICE" ]]; then
+  info "Detected service: $SERVICE"
+  if systemctl is-active --quiet "$SERVICE"; then
+    warn "Service $SERVICE is running. Installation will not proceed while it is active."
+    if ask_yes "Stop $SERVICE using sudo systemctl stop?"; then
+      sudo systemctl stop "$SERVICE"
+      systemctl is-active --quiet "$SERVICE" && fail 'Service still active; refusing to install.'
+    else
+      fail 'Installation cancelled; existing binaries backed up.'
     fi
   fi
+else
+  warn 'Could not detect cnode/cardano-node systemd unit. Ensure node is stopped.'
+  ask_yes 'Confirm node is stopped and continue?' || fail 'Installation cancelled.'
 fi
- rm -f "${PARENT}"/software_upgrade.sh.tmp
-
-
-###################################
-# sudo password for sudo commands #
-###################################
-
-if [[ "$(/usr/bin/whoami)" != "root" ]]; then
-sudo -p "The script needs the admin/sudo password to continue, please enter: " date 2>/dev/null 1>&2
-        if [ ! $? = 0 ]; then
-            echo "You entered an invalid password. Script aborted."
-            exit 1
-        fi
+# Detect a running process independently of the unit name.
+if command -v pgrep >/dev/null 2>&1 && pgrep -x cardano-node >/dev/null 2>&1; then
+  fail 'cardano-node process still running. Refusing to replace binaries.'
 fi
 
-####################################
-# Operating System (Linux) upgrade #
-####################################
-read -p "Update Operating System (Linux)? (yes or [no]): " INPUT
+CURRENT_STAGE='installing binaries'
+# Stage files on destination filesystem, then atomically rename each into place.
+NODE_TMP="$(mktemp "$BIN_DIR/.cardano-node.XXXXXXXX")"
+CLI_TMP="$(mktemp "$BIN_DIR/.cardano-cli.XXXXXXXX")"
+cleanup_tmp() { rm -f "${NODE_TMP:-}" "${CLI_TMP:-}"; }
+trap 'rc=$?; cleanup_tmp; if (( rc != 0 )); then warn "Stopped during: $CURRENT_STAGE (exit $rc). Log: $LOG_FILE"; fi' EXIT
+install -m 755 "$NODE_BUILT" "$NODE_TMP"
+install -m 755 "$CLI_BUILT" "$CLI_TMP"
+mv -f "$NODE_TMP" "$BIN_DIR/cardano-node"
+mv -f "$CLI_TMP" "$BIN_DIR/cardano-cli"
+info 'Installed versions'
+"$BIN_DIR/cardano-node" --version
+"$BIN_DIR/cardano-cli" version
 
-case $INPUT in
-  y|yes)
-        echo "Updating Operating System (Linux), please wait"
-        sleep 3
-        sudo apt-get update        # command is used to download package information from all configured sources.
-        sudo apt-get upgrade       # You run sudo apt-get upgrade to install available upgrades of all packages currently installed on the system from the sources configured via sources. list file. New packages will be installed if required to satisfy dependencies, but existing packages will never be removed
-        ;;
-*)
-        echo "Skipped! The software upgrade will continue without updating the Operating System, please wait"
-        sleep 3
-        ;;
-esac
-
-###################
-# Running prereqs #
-###################
-
-read -p "Update guild-deploy script and download the latest scripts/files? (yes or [no]): " INPUT
-
-case $INPUT in
-    y|yes)
-       
-        cd ~/tmp
-        rm guild-deploy.sh                                                                                                            # this command will delete the last/old prereqs file
-        wget https://raw.githubusercontent.com/cardano-community/guild-operators/master/scripts/cnode-helper-scripts/guild-deploy.sh  # this command will download the latest prereqs file
-        chmod +x guild-deploy.sh                                                                                                      # this command will make the file executable
-                echo "Downloading the latest scripts/files, please wait"
-                ./guild-deploy.sh
-                
-       sleep 1 
-        
-        ;;
-
-    *)
-        
-        echo "Skipped! The software upgrade will continue without updating the guild-deploy script"
-sleep 1
-        
-        ;;
-esac
-
-#################################
-# Node software upgrade section #
-#################################
-
-
-cd ~/git/cardano-node
-
-# get list of recent releases
-# TODO: handle no-connect errors
-available=$(curl --stderr - https://github.com/input-output-hk/cardano-node/tags | grep tag | grep -v dat | grep -v refs | grep releases | cut -d \/ -f6 | cut -d\" -f1 | grep -v ^$ | \
-        sed -e 's/.*\"\/input-output-hk\/cardano-node\/releases\/tag\/\(.*\)\".*/\1/' | \
-        while read line; do n=$((++n)) && echo "$n: " "$line "; done)
-
-# show list of releases in menu
-selection=$(dialog --backtitle "$backtitle" --output-fd 1 --title "Select release to install" \
-        --menu "Available recent releases:" 20 40 10 $available)
-clear
-# if nothing is selected, quit
-if [ -z $selection ]; then
-  clear
-  echo "caradano-node software upgrade canceled"
-  exit 1
+info "Rollback files: $BACKUP_DIR"
+if [[ -n "$SERVICE" ]]; then
+  if ask_yes "Start $SERVICE now?"; then
+    sudo systemctl start "$SERVICE"
+    sudo systemctl --no-pager --full status "$SERVICE" || warn 'Service status is not healthy; inspect logs.'
+    info "Recent logs: sudo journalctl -u $SERVICE -n 80 --no-pager"
+  else
+    warn "Service $SERVICE remains stopped. Start manually: sudo systemctl start $SERVICE"
+  fi
 fi
-
-# grab the version number corresponding to the selected version
-version=$(grep "${selection}" <<< "$available" | \
-        sed -e 's/[0-9]: //' | \
-        sed -e 's/ //')
-echo Selected version: $version
-
-echo "Checking for current version, please wait... "
-sleep 3
-# TODO: handle exception if cardano-node is not installed/found!
-current_version=$(cardano-node --version | grep node | cut -c13-20)     # checking for the version running on server
-echo "Current version running:" $current_version
-
-if [ $current_version = $version ]; then
-        {
-        while true; do
-        read -p "Version already installed, do you want to continue anyway? (yes or no) "  INPUT
-                if [ "$INPUT" = "no" ]; then
-                        echo "Upgrade skipped, software" $current_version "already installed!"
-                        sleep 3
-                        exit 1
-                elif [ "$INPUT" = "yes" ]; then
-                        echo "Upgrading cardano-node to" $current_version...
-                        sleep 3
-                else
-                        echo  "yes or no"
-                        continue
-                fi
-        break
-        done
-        }
-fi
-
-        echo "Stopping cardano-node..."
-               sudo systemctl stop cnode
-                sleep 10
-        echo "Updating cabal, please wait..."
-               cabal update
-               cd ~/git
-               sudo rm -R cardano-node
-               git clone https://github.com/input-output-hk/cardano-node
-               cd cardano-node
-
-               git fetch --tags --all
-               git checkout $version
-
-
-               echo -e "package cardano-crypto-praos\n  flags: -external-libsodium-vrf" > cabal.project.local
-
-         echo "Starting cardano-node software upgrade, it will take a while, meantime you can enjoy some coffee :)"
-               $CNODE_HOME/scripts/cabal-build-all.sh
-
-        echo "Software upgrade completed successfully , starting cardano-node... "
-                sudo systemctl start cnode
-                sleep 10
-        cd $CNODE_HOME/scripts
-
-{
-while true; do
-
-        read -p "cardano-node started, do you want to open gLiveView? (yes or no): " INPUT
-                if [ "$INPUT" = "no" ]; then
-                        echo "Good-bye!"
-                        exit 1
-                elif [ "$INPUT" = "yes" ]; then
-                        echo "Opening gLiveView, please wait..."
-                        sleep 3
-                        ./gLiveView.sh
-                else
-                        echo  "yes or no"
-                        continue
-                fi
-        break
-        done
-}
+info "Done. Full log: $LOG_FILE"
